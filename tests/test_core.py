@@ -72,3 +72,28 @@ def test_report_formats():
     res = prepare(slab(z, y, x), SP)
     txt = format_report(res.report)
     assert 'Output volume' in txt
+
+
+def test_thin_window_in_wall_is_thickened_not_cut_out():
+    z, y, x = grid()
+    # thick frame with a 0.5 mm membrane window in the middle
+    frame = (z > 4) & (z < 9) & (y > 4) & (y < 26) & (x > 4) & (x < 26)
+    window = (y > 10) & (y < 20) & (x > 10) & (x < 20)
+    membrane = window & (z > 6.25) & (z < 6.75)
+    part = (frame & ~window) | membrane
+    res = prepare(part, SP, params=Params())
+    centre = res.mask[:, int(15 / H), int(15 / H)]
+    assert centre.any(), 'membrane must not be cut out'
+    assert centre.sum() * H >= 1.0, f'membrane should be thickened to ~1.2 mm, got {centre.sum() * H:.2f} mm'
+    assert res.report['spikes_removed'] == 0
+
+
+def test_thick_patch_in_thin_wall_is_not_punched_out():
+    z, y, x = grid()
+    base = slab(z, y, x)
+    # vertical 0.6 mm wall with a 3 mm thick boss in the middle: thin wall around a thicker patch
+    wall = (x > 4) & (x < 26) & (y > 14.7) & (y < 15.3) & (z >= 9) & (z < 18)
+    boss = ((x - 15) ** 2 + (z - 13.5) ** 2 < 2.0 ** 2) & (y > 13.5) & (y < 16.5)
+    res = prepare(base | wall | boss, SP, params=Params())
+    assert res.mask[int(13.5 / H), int(15 / H), int(15 / H)], 'boss inside the wall must stay'
+    assert len(res.report['appendages_removed']) == 0

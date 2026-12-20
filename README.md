@@ -9,7 +9,7 @@ choose (for example the bone around teeth, so the teeth still fit their sockets)
 
 ![Synthetic example: before and after](docs/images/synthetic_demo.png)
 
-*Synthetic test part: the thin wall is thickened, the knob on a 0.7 mm neck, the thread and the speck are removed,
+*Synthetic test part: the thin wall is thickened (not cut out), the knob on a 0.7 mm neck, the thread and the speck are removed,
 and the protected cylinder (orange) and the material around it are untouched.*
 
 ## What it does
@@ -17,9 +17,9 @@ and the protected cylinder (orange) and the material around it are untouched.*
 | Step | What happens | Main setting |
 |---|---|---|
 | Crop | Optional ROI box; its faces become flat cuts, useful as a print base | Crop ROI |
-| Thicken | Thin walls grow outward; growth ramps to zero near protected segments | Thicken by (default 0.45 mm) |
-| Spikes and threads | Small pieces that are thinner than ~2.5 mm everywhere are removed | Remove spikes smaller than |
-| Weak necks | Chunks that come loose when the model is eroded are removed if small | Necks under (default 3 mm), unless bigger than |
+| Spikes and threads | Small, rod-shaped pieces thinner than ~2.5 mm are removed. Thin *wall* patches are never cut out | Remove spikes smaller than |
+| Weak necks | Chunks hanging on a narrow, rod-like neck are removed if small. A thicker patch joined by wall all around is kept | Necks under (default 3 mm), unless bigger than |
+| Thicken | Thin walls grow until they reach a minimum wall (default 1.2 mm), at least 0.45 mm, at most 1 mm per side; growth ramps to zero near protected segments | Thicken by |
 | Clean up | Keep the largest piece, fill enclosed cavities | checkboxes |
 | Protect | Bone within the protect distance of protected segments is restored exactly | Protect distance (default 2 mm) |
 

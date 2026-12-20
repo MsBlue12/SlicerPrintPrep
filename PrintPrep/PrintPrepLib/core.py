@@ -6,12 +6,13 @@ voxel spacing in mm. Every distance parameter is in millimetres.
 Pipeline
 --------
 1. Crop to an optional box (with a margin so cut faces stay clean), then trim exactly.
-2. Thicken thin walls by an outward offset, ramping the offset down to zero near
+2. On the original geometry, remove small rod-shaped spikes and threads (thin material that
+   disappears under a morphological opening). Thin wall patches are recognised by shape and kept.
+3. Remove appendages on weak necks: chunks that separate from the main body when the model is
+   opened at a given radius, if the joining material is a narrow neck (not a ring of wall) and
+   removing them would not open a hole through a wall.
+4. Thicken what remains: thin walls grow toward a minimum wall thickness, ramping to zero near
    protected structures, so protected regions (for example teeth sockets) are unchanged.
-3. Remove small spikes and threads: thin material that disappears under a morphological
-   opening and forms only a small piece.
-4. Remove appendages on weak necks: chunks that separate from the main body when the
-   model is opened at a given radius (neck thinner than 2 x radius) and are small.
 5. Keep the largest connected piece and fill enclosed cavities.
 6. Restore protected zones exactly from the original mask.
 
@@ -26,13 +27,17 @@ from scipy import ndimage as nd
 
 @dataclass
 class Params:
-    thicken_mm: float = 0.45          # outward offset applied away from protected regions
+    thicken_mm: float = 0.45          # minimum outward offset applied away from protected regions
+    min_wall_mm: float = 1.2          # thin walls are grown until they reach about this thickness
+    max_thicken_mm: float = 1.0       # cap on the outward offset at any point
     protect_mm: float = 2.0           # bone within this distance of protected segments is untouched
     ramp_mm: float = 3.0              # offset ramps from 0 to thicken_mm over this distance
     smooth_sigma_mm: float = 0.25     # light smoothing of the offset surface
     spike_radius_mm: float = 1.25     # opening radius used to find spikes/threads
     spike_max_volume_mm3: float = 80.0
+    spike_max_width_ratio: float = 3.0   # thin pieces wider than this x their thickness are walls, not spikes
     neck_radii_mm: tuple = (0.75, 1.0, 1.5)   # necks thinner than 2*r are considered weak
+    neck_wall_ratio: float = 2.2      # a 'neck' wider than this x its thickness is a wall, so the piece stays
     appendage_max_volume_mm3: float = 300.0   # larger chunks are kept even if their neck is weak
     cut_face_margin_mm: float = 1.5   # appendage candidates touching crop faces are kept
     keep_largest: bool = True
@@ -57,6 +62,40 @@ def _opening(m, r, spacing):
     return _edt(~inner, spacing) <= r
 
 
+def _punches_hole(solid, region, min_vox=20):
+    """True if `region` sits inside a wall rather than sticking out into open space.
+
+    Look at the thin layer of empty space directly around the region. Around something that
+    sticks out (a knob, a post) that air layer is one connected envelope. Around a patch of a
+    wall, the wall itself splits the air layer into two sides; removing the patch would join
+    them, i.e. punch a hole through the wall.
+    """
+    shell = nd.binary_dilation(region, iterations=3) & ~region & ~solid
+    lab, n = nd.label(shell)
+    if n < 2:
+        return False
+    sizes = np.bincount(lab.ravel())[1:]
+    return int((sizes >= min_vox).sum()) >= 2
+
+
+def _second_width(m, lab, idx, spacing):
+    """Second-largest extent (mm) of each labelled piece, from its coordinate covariance."""
+    k, j, i = np.nonzero(m)
+    L = lab[k, j, i]
+    pts = np.stack([k * spacing[0], j * spacing[1], i * spacing[2]], 1)
+    n = np.bincount(L, minlength=idx[-1] + 1).astype(float)
+    n[n == 0] = 1
+    mean = np.stack([np.bincount(L, pts[:, a], idx[-1] + 1) for a in range(3)], 1) / n[:, None]
+    d = pts - mean[L]
+    cov = np.zeros((idx[-1] + 1, 3, 3))
+    for a in range(3):
+        for b in range(a, 3):
+            c = np.bincount(L, d[:, a] * d[:, b], idx[-1] + 1) / n
+            cov[:, a, b] = cov[:, b, a] = c
+    ev = np.linalg.eigvalsh(cov[idx])            # ascending
+    return np.sqrt(12 * np.clip(ev[:, 1], 0, None))  # width of a uniform slab with that variance
+
+
 def _bbox(mask, pad):
     idx = np.argwhere(mask)
     if len(idx) == 0:
@@ -66,7 +105,7 @@ def _bbox(mask, pad):
     return tuple(slice(a, b) for a, b in zip(lo, hi))
 
 
-def prepare(mask, spacing, protect=None, crop_box=None, params: Params | None = None, log=print) -> Result:
+def prepare(mask, spacing, protect=None, crop_box=None, params: Params | None = None, log=print, debug=None) -> Result:
     """Make a segmentation mask printable.
 
     mask      : bool array [k, j, i]
@@ -113,21 +152,29 @@ def prepare(mask, spacing, protect=None, crop_box=None, params: Params | None = 
     report['input_mm3'] = round(float(orig[keep_box].sum() * vox), 1)
 
     # --- signed distance (negative inside) and offset field
-    sdf = np.where(work, -_edt(work, spacing), _edt(~work, spacing)).astype(np.float32)
+    hv = 0.5 * float(np.mean(spacing))   # the surface lies half a voxel from voxel centres
+
+    def signed_distance(m):
+        ins = _edt(m, spacing).astype(np.float32)
+        return np.where(m, -(ins - hv), _edt(~m, spacing) - hv).astype(np.float32), ins
+
+    def smooth(a):
+        return nd.gaussian_filter(a, [p.smooth_sigma_mm / s for s in spacing]) if p.smooth_sigma_mm > 0 else a
+
     if prot.any():
         dP = _edt(~prot, spacing).astype(np.float32)
-        t = np.clip((dP - p.protect_mm) / max(p.ramp_mm, 1e-6), 0, 1) * p.thicken_mm
+        ramp = np.clip((dP - p.protect_mm) / max(p.ramp_mm, 1e-6), 0, 1).astype(np.float32)
         protected_zone = dP <= p.protect_mm
     else:
-        dP = None
-        t = np.full(work.shape, p.thicken_mm, np.float32)
+        ramp = np.ones(work.shape, np.float32)
         protected_zone = np.zeros(work.shape, bool)
-    if p.smooth_sigma_mm > 0:
-        sdf = nd.gaussian_filter(sdf, [p.smooth_sigma_mm / s for s in spacing])
-    body = (sdf < t) | (work & protected_zone)
-    log(f'thickened by up to {p.thicken_mm} mm')
 
-    # --- spikes and threads
+    # ---- stage 1: find what to remove, on the original geometry with a light uniform offset
+    sdf, _ = signed_distance(work)
+    # (detection deliberately uses the slightly thinner voxel-centre geometry, so weak necks show up)
+    body = (smooth(sdf) < ramp * p.thicken_mm - hv) | (work & protected_zone)
+    del sdf
+
     n_spikes = 0
     if p.spike_radius_mm > 0 and p.spike_max_volume_mm3 > 0:
         thin = body & ~_opening(body, p.spike_radius_mm, spacing)
@@ -136,14 +183,19 @@ def prepare(mask, spacing, protect=None, crop_box=None, params: Params | None = 
             idx = np.arange(1, n + 1)
             vols = nd.sum(thin, lab, idx) * vox
             near = nd.maximum(protected_zone, lab, idx) if prot.any() else np.zeros(n, bool)
+            # shape of each piece: thickness vs. its second-largest extent (rod/thread vs. wall patch)
+            thick = 2 * nd.maximum(_edt(body, spacing), lab, idx)
+            widths = _second_width(thin, lab, idx, spacing)
+            rodlike = widths <= p.spike_max_width_ratio * np.maximum(thick, min(spacing))
             kill = np.zeros(n + 1, bool)
-            kill[1:] = (vols < p.spike_max_volume_mm3) & ~near.astype(bool)
+            kill[1:] = (vols < p.spike_max_volume_mm3) & ~near.astype(bool) & rodlike
+            if debug is not None: debug['spikes'] = (kill[lab], sl)
             body &= ~kill[lab]
             n_spikes = int(kill.sum())
+            report['thin_wall_patches_kept'] = int(((vols < p.spike_max_volume_mm3) & ~rodlike).sum())
     report['spikes_removed'] = n_spikes
     log(f'removed {n_spikes} spike/thread pieces')
 
-    # --- appendages on weak necks
     appendages = []
     analysis = body | prot
     for r in sorted(p.neck_radii_mm):
@@ -157,17 +209,61 @@ def prepare(mask, spacing, protect=None, crop_box=None, params: Params | None = 
         touches_cut = nd.maximum(near_cut, lab, idx).astype(bool)
         touches_prot = nd.maximum(protected_zone, lab, idx).astype(bool) if prot.any() else np.zeros(n, bool)
         sel = np.zeros(n + 1, bool)
+        objs = nd.find_objects(lab)
+        grow = [int(np.ceil((r + 2.0) / s)) for s in spacing]
         for i in range(n):
             if i + 1 == main or sizes[i] > p.appendage_max_volume_mm3 or touches_cut[i] or touches_prot[i]:
+                continue
+            # local window around the candidate
+            w = tuple(slice(max(o.start - g, 0), o.stop + g) for o, g in zip(objs[i], grow))
+            core = lab[w] == i + 1
+            reg = (_edt(~core, spacing) <= r + 0.5 * max(spacing)) & body[w] & ~protected_zone[w]
+            # beyond a crop face the wall really continues, so count that space as solid
+            # the material joining the candidate to the rest: a narrow neck (rod-like) means a real
+            # appendage; a wide, flat ring of wall means a thicker patch inside a wall -> keep it
+            dc = _edt(~core, spacing)
+            # skip the core's own surface skin (opening rounds it off), look just beyond it
+            conn = analysis[w] & ~op[w] & (dc > 2 * max(spacing)) & (dc <= r + 1.0)
+            wall_like = False
+            if conn.sum() > 10:
+                cl = conn.astype(np.int32)
+                cw = _second_width(conn, cl, np.array([1]), spacing)[0]
+                ct = 2 * float(_edt(analysis[w], spacing)[conn].max())
+                wall_like = cw > p.neck_wall_ratio * max(ct, min(spacing))
+                if debug is not None: debug.setdefault("conn", []).append((round(float(sizes[i]),1), round(float(cw),2), round(ct,2), wall_like, [round((objs[i][a].start+objs[i][a].stop)/2*spacing[a]+sl[a].start*spacing[a],1) for a in range(3)]))
+            if wall_like or _punches_hole(body[w] | ~keep_box[w], reg):
+                report.setdefault('wall_patches_kept', 0)
+                report['wall_patches_kept'] += 1
                 continue
             sel[i + 1] = True
             appendages.append({'neck_under_mm': round(2 * r, 2), 'core_mm3': round(float(sizes[i]), 1)})
         if sel.any():
             region_r = (_edt(~sel[lab], spacing) <= r + 0.5 * max(spacing)) & body & ~protected_zone
+            if debug is not None: debug.setdefault('append', []).append((region_r.copy(), sl))
             body &= ~region_r
             analysis = body | prot
     report['appendages_removed'] = appendages
     log(f'removed {len(appendages)} appendages on weak necks')
+
+    # material that stage 1 deliberately took away (spikes, threads, weak-neck appendages).
+    # Loose pieces are judged later, after thickening, because thickening reconnects thin wall patches.
+    cut = work & ~body
+    del body, analysis
+
+    # ---- stage 2: thicken what remains, more where walls are thin
+    work2 = work & ~cut
+    sdf, inside = signed_distance(work2)
+    r_look = max(p.min_wall_mm, p.max_thicken_mm + max(spacing))
+    half = nd.maximum_filter(inside, size=[2 * int(np.ceil(r_look / s)) + 1 for s in spacing])
+    del inside
+    want = np.clip(p.min_wall_mm / 2 - half, p.thicken_mm, max(p.max_thicken_mm, p.thicken_mm)).astype(np.float32)
+    del half
+    body = (smooth(sdf) < ramp * want) | (work2 & protected_zone)
+    # thickening must not grow back into what was deliberately removed
+    body &= ~(cut & ~work2) | protected_zone
+    body &= ~(nd.binary_dilation(cut, iterations=1) & ~work2 & ~protected_zone)
+    del sdf, want
+    log(f'thickened thin walls toward {p.min_wall_mm} mm (offset {p.thicken_mm}-{p.max_thicken_mm} mm)')
 
     # --- connectivity, cavities, protected zones
     if p.exclude_protected:
@@ -216,6 +312,7 @@ def format_report(rep: dict) -> str:
         f"Input volume:   {rep['input_mm3']:.0f} mm³",
         f"Output volume:  {rep['output_mm3']:.0f} mm³  (added {rep['added_mm3']:.0f}, removed {rep['removed_mm3']:.0f})",
         f"Spikes/threads removed: {rep['spikes_removed']}",
+        f"Thin wall patches kept and thickened: {rep.get('thin_wall_patches_kept', 0) + rep.get('wall_patches_kept', 0)}",
         f"Appendages on weak necks removed: {len(rep['appendages_removed'])}",
     ]
     for a in rep['appendages_removed']:
