@@ -193,7 +193,7 @@ class PrintPrepTest(ScriptedLoadableModuleTest):
         slicer.util.updateVolumeFromArray(vol, (plate | neck | knob).astype(np.int16) * 1000)
         seg = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentationNode")
         seg.SetReferenceImageGeometryParameterFromVolumeNode(vol)
-        sid = seg.GetSegmentation().AddEmptySegment("bone")
+        sid = seg.GetSegmentation().AddEmptySegment("bone", "bone")
         slicer.util.updateSegmentBinaryLabelmapFromArray((plate | neck | knob).astype(np.uint8), seg, sid, vol)
         report = PrintPrepLogic().run(seg, sid, vol, params=Params(thicken_mm=0.0))
         self.assertIn("Appendages on weak necks removed: 1", report)
