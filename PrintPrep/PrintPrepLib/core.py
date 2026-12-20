@@ -42,6 +42,7 @@ class Params:
     peninsula_stub_mm: float = 3.0    # thin material further than this from solid support is checked
     peninsula_max_width_mm: float = 8.0     # ...and removed if it is narrower than this (a strip or rod)
     peninsula_elongation: float = 1.5       # ...and reaches at least this many times its width away from support
+    peninsula_teeth_clearance_mm: float = -1.0  # peninsula search stays this far from protected segments (-1: protect + ramp)
     appendage_max_volume_mm3: float = 300.0   # larger chunks are kept even if their neck is weak
     cut_face_margin_mm: float = 1.5   # appendage candidates touching crop faces are kept
     keep_largest: bool = True
@@ -83,7 +84,7 @@ def _geodesic(seed, domain, spacing, max_mm):
     return dist
 
 
-def _punches_hole(solid, region, min_vox=20):
+def _punches_hole(solid, region, min_vox=20, valid=None):
     """True if `region` sits inside a wall rather than sticking out into open space.
 
     Look at the thin layer of empty space directly around the region. Around something that
@@ -92,6 +93,8 @@ def _punches_hole(solid, region, min_vox=20):
     them, i.e. punch a hole through the wall.
     """
     shell = nd.binary_dilation(region, iterations=3) & ~region & ~solid
+    if valid is not None:   # ignore space beyond crop faces: it is neither wall nor open air
+        shell &= valid
     lab, n = nd.label(shell)
     if n < 2:
         return False
@@ -257,7 +260,6 @@ def prepare(mask, spacing, protect=None, crop_box=None, params: Params | None = 
             w = tuple(slice(max(o.start - g, 0), o.stop + g) for o, g in zip(objs[i], grow))
             core = lab[w] == i + 1
             reg = (_edt(~core, spacing) <= r + 0.5 * max(spacing)) & body[w] & ~protected_zone[w]
-            # beyond a crop face the wall really continues, so count that space as solid
             # the material joining the candidate to the rest: a narrow neck (rod-like) means a real
             # appendage; a wide, flat ring of wall means a thicker patch inside a wall -> keep it
             dc = _edt(~core, spacing)
@@ -270,7 +272,7 @@ def prepare(mask, spacing, protect=None, crop_box=None, params: Params | None = 
                 ct = 2 * float(_edt(analysis[w], spacing)[conn].max())
                 wall_like = cw > p.neck_wall_ratio * max(ct, min(spacing))
                 if debug is not None: debug.setdefault("conn", []).append((round(float(sizes[i]),1), round(float(cw),2), round(ct,2), wall_like, [round((objs[i][a].start+objs[i][a].stop)/2*spacing[a]+sl[a].start*spacing[a],1) for a in range(3)]))
-            if wall_like or _punches_hole(body[w] | ~keep_box[w], reg):
+            if wall_like or _punches_hole(body[w], reg, valid=keep_box[w]):
                 report.setdefault('wall_patches_kept', 0)
                 report['wall_patches_kept'] += 1
                 continue
@@ -292,7 +294,8 @@ def prepare(mask, spacing, protect=None, crop_box=None, params: Params | None = 
         reach = p.peninsula_stub_mm + p.peninsula_max_width_mm * 4
         dist = _geodesic(core, body, spacing, reach)
         # stay out of the whole teeth zone, including the ramp where thickening fades in
-        near_prot = (dP <= p.protect_mm + p.ramp_mm) if prot.any() else protected_zone
+        clear = p.peninsula_teeth_clearance_mm if p.peninsula_teeth_clearance_mm >= 0 else p.protect_mm + p.ramp_mm
+        near_prot = (dP <= clear) if prot.any() else protected_zone
         far = thin & (dist > p.peninsula_stub_mm) & ~near_prot
         lab, n = nd.label(far)
         if n:
@@ -309,7 +312,7 @@ def prepare(mask, spacing, protect=None, crop_box=None, params: Params | None = 
                     continue
                 g = [int(np.ceil(2.0 / s)) for s in spacing]
                 w = tuple(slice(max(o.start - gg, 0), o.stop + gg) for o, gg in zip(objs[i], g))
-                if _punches_hole(body[w] | ~keep_box[w], lab[w] == i + 1):
+                if _punches_hole(body[w], lab[w] == i + 1, valid=keep_box[w]):
                     continue   # it is part of a wall (a ridge or strip of wall), not a free peninsula
                 kill[i + 1] = True
                 peninsulas.append({'length_mm': round(float(outreach[i]) + p.peninsula_stub_mm, 1), 'width_mm': round(float(w2[i]), 1)})
