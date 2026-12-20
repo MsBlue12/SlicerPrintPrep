@@ -1,0 +1,37 @@
+# ---------------------------------------------------------------------------
+# Patient data must never be committed.
+# Medical images and models made from real scans can identify a person.
+# Use Slicer's sample data or public datasets for examples and tests.
+# ---------------------------------------------------------------------------
+*.dcm
+*.DCM
+*.dicom
+DICOM/
+DICOMs/
+*.nii
+*.nii.gz
+*.nrrd
+*.seg.nrrd
+*.nhdr
+*.mha
+*.mhd
+*.raw
+*.vtk
+*.vtp
+*.vti
+*.stl
+*.STL
+*.3mf
+*.obj
+*.ply
+*.mrb
+*.mrml
+*.zip
+
+# Python / build
+__pycache__/
+*.pyc
+.pytest_cache/
+build/
+*.egg-info/
+.DS_Store

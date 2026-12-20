@@ -1,0 +1,16 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: No patient data in the repository
+        run: python scripts/check_no_patient_data.py --all
+      - name: Install test dependencies
+        run: pip install numpy scipy pytest
+      - name: Unit tests (core algorithms, synthetic data only)
+        run: python -m pytest -q tests
