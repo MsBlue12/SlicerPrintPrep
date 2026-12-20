@@ -19,6 +19,7 @@ and the protected cylinder (orange) and the material around it are untouched.*
 | Crop | Optional ROI box; its faces become flat cuts, useful as a print base | Crop ROI |
 | Spikes and threads | Small, rod-shaped pieces thinner than ~2.5 mm are removed. Thin *wall* patches are never cut out | Remove spikes smaller than |
 | Weak necks | Chunks hanging on a narrow, rod-like neck are removed if small. A thicker patch joined by wall all around is kept | Necks under (default 3 mm), unless bigger than |
+| Peninsulas | Long, narrow thin members that reach far from solid bone (with a free end, not part of a wall) are trimmed back to a short stub. Teeth zones are left alone | Peninsula settings in `Params` |
 | Thicken | Thin walls grow until they reach a minimum wall (default 1.2 mm), at least 0.45 mm, at most 1 mm per side; growth ramps to zero near protected segments | Thicken by |
 | Clean up | Keep the largest piece, fill enclosed cavities | checkboxes |
 | Protect | Bone within the protect distance of protected segments is restored exactly | Protect distance (default 2 mm) |

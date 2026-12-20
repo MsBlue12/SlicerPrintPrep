@@ -97,3 +97,14 @@ def test_thick_patch_in_thin_wall_is_not_punched_out():
     res = prepare(base | wall | boss, SP, params=Params())
     assert res.mask[int(13.5 / H), int(15 / H), int(15 / H)], 'boss inside the wall must stay'
     assert len(res.report['appendages_removed']) == 0
+
+
+def test_long_skinny_strip_is_trimmed_but_wide_wall_stays():
+    z, y, x = grid()
+    base = slab(z, y, x)
+    strip = (x > 8) & (x < 11) & (y > 9.4) & (y < 10.6) & (z >= 9) & (z < 19)     # 3 mm x 1.2 mm x 10 mm fin
+    wall = (x > 14) & (x < 26) & (y > 19.4) & (y < 20.6) & (z >= 9) & (z < 19)    # 12 mm wide, same height
+    res = prepare(base | strip | wall, SP, params=Params())
+    assert not res.mask[int(17 / H), int(10 / H), int(9.5 / H)], 'tip of the skinny fin should be trimmed'
+    assert res.mask[int(17 / H), int(20 / H), int(20 / H)], 'wide wall must stay'
+    # (a fin this small may already go in the spike step; either way the tip must be gone)

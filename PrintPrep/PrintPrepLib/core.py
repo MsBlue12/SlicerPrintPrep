@@ -38,6 +38,10 @@ class Params:
     spike_max_width_ratio: float = 3.0   # thin pieces wider than this x their thickness are walls, not spikes
     neck_radii_mm: tuple = (0.75, 1.0, 1.5)   # necks thinner than 2*r are considered weak
     neck_wall_ratio: float = 2.2      # a 'neck' wider than this x its thickness is a wall, so the piece stays
+    peninsula_core_radius_mm: float = 2.0   # material thicker than 2x this counts as solid support
+    peninsula_stub_mm: float = 3.0    # thin material further than this from solid support is checked
+    peninsula_max_width_mm: float = 8.0     # ...and removed if it is narrower than this (a strip or rod)
+    peninsula_elongation: float = 1.5       # ...and reaches at least this many times its width away from support
     appendage_max_volume_mm3: float = 300.0   # larger chunks are kept even if their neck is weak
     cut_face_margin_mm: float = 1.5   # appendage candidates touching crop faces are kept
     keep_largest: bool = True
@@ -60,6 +64,23 @@ def _edt(m, spacing):
 def _opening(m, r, spacing):
     inner = _edt(m, spacing) > r
     return _edt(~inner, spacing) <= r
+
+
+def _geodesic(seed, domain, spacing, max_mm):
+    """Approximate distance (mm) from `seed`, travelling only through `domain`."""
+    step = float(np.mean(spacing))
+    dist = np.full(domain.shape, np.inf, np.float32)
+    reached = seed & domain
+    dist[reached] = 0
+    struct = nd.generate_binary_structure(3, 1)
+    for k in range(1, int(np.ceil(max_mm / step)) + 1):
+        grown = nd.binary_dilation(reached, struct, mask=domain)
+        new = grown & ~reached
+        if not new.any():
+            break
+        dist[new] = k * step
+        reached = grown
+    return dist
 
 
 def _punches_hole(solid, region, min_vox=20):
@@ -94,6 +115,23 @@ def _second_width(m, lab, idx, spacing):
             cov[:, a, b] = cov[:, b, a] = c
     ev = np.linalg.eigvalsh(cov[idx])            # ascending
     return np.sqrt(12 * np.clip(ev[:, 1], 0, None))  # width of a uniform slab with that variance
+
+
+def _first_width(m, lab, idx, spacing):
+    """Largest extent (mm) of each labelled piece (length of a uniform rod with that variance)."""
+    k, j, i = np.nonzero(m)
+    L = lab[k, j, i]
+    pts = np.stack([k * spacing[0], j * spacing[1], i * spacing[2]], 1)
+    n = np.bincount(L, minlength=idx[-1] + 1).astype(float); n[n == 0] = 1
+    mean = np.stack([np.bincount(L, pts[:, a], idx[-1] + 1) for a in range(3)], 1) / n[:, None]
+    d = pts - mean[L]
+    cov = np.zeros((idx[-1] + 1, 3, 3))
+    for a in range(3):
+        for b in range(a, 3):
+            c = np.bincount(L, d[:, a] * d[:, b], idx[-1] + 1) / n
+            cov[:, a, b] = cov[:, b, a] = c
+    ev = np.linalg.eigvalsh(cov[idx])
+    return np.sqrt(12 * np.clip(ev[:, 2], 0, None))
 
 
 def _bbox(mask, pad):
@@ -161,6 +199,7 @@ def prepare(mask, spacing, protect=None, crop_box=None, params: Params | None = 
     def smooth(a):
         return nd.gaussian_filter(a, [p.smooth_sigma_mm / s for s in spacing]) if p.smooth_sigma_mm > 0 else a
 
+    dP = None
     if prot.any():
         dP = _edt(~prot, spacing).astype(np.float32)
         ramp = np.clip((dP - p.protect_mm) / max(p.ramp_mm, 1e-6), 0, 1).astype(np.float32)
@@ -245,6 +284,41 @@ def prepare(mask, spacing, protect=None, crop_box=None, params: Params | None = 
     report['appendages_removed'] = appendages
     log(f'removed {len(appendages)} appendages on weak necks')
 
+    # --- peninsulas: long, narrow thin members that reach far from solid support
+    peninsulas = []
+    if p.peninsula_stub_mm > 0:
+        core = _opening(body, p.peninsula_core_radius_mm, spacing)
+        thin = body & ~core
+        reach = p.peninsula_stub_mm + p.peninsula_max_width_mm * 4
+        dist = _geodesic(core, body, spacing, reach)
+        # stay out of the whole teeth zone, including the ramp where thickening fades in
+        near_prot = (dP <= p.protect_mm + p.ramp_mm) if prot.any() else protected_zone
+        far = thin & (dist > p.peninsula_stub_mm) & ~near_prot
+        lab, n = nd.label(far)
+        if n:
+            idx = np.arange(1, n + 1)
+            w2 = _second_width(far, lab, idx, spacing)
+            dfin = np.where(np.isfinite(dist), dist, reach + 1)
+            # how far each piece reaches away from support (along its length, not along a wall's edge)
+            outreach = nd.maximum(dfin, lab, idx) - nd.minimum(dfin, lab, idx)
+            vols = nd.sum(far, lab, idx) * vox
+            kill = np.zeros(n + 1, bool)
+            objs = nd.find_objects(lab)
+            for i in range(n):
+                if vols[i] < 0.5 or w2[i] > p.peninsula_max_width_mm or outreach[i] < p.peninsula_elongation * max(w2[i], min(spacing)):
+                    continue
+                g = [int(np.ceil(2.0 / s)) for s in spacing]
+                w = tuple(slice(max(o.start - gg, 0), o.stop + gg) for o, gg in zip(objs[i], g))
+                if _punches_hole(body[w] | ~keep_box[w], lab[w] == i + 1):
+                    continue   # it is part of a wall (a ridge or strip of wall), not a free peninsula
+                kill[i + 1] = True
+                peninsulas.append({'length_mm': round(float(outreach[i]) + p.peninsula_stub_mm, 1), 'width_mm': round(float(w2[i]), 1)})
+            if debug is not None: debug['peninsulas'] = (kill[lab], sl)
+            body &= ~kill[lab]
+        del dist, core, thin, far
+    report['peninsulas_trimmed'] = peninsulas
+    log(f'trimmed {len(peninsulas)} long skinny peninsulas')
+
     # material that stage 1 deliberately took away (spikes, threads, weak-neck appendages).
     # Loose pieces are judged later, after thickening, because thickening reconnects thin wall patches.
     cut = work & ~body
@@ -317,6 +391,10 @@ def format_report(rep: dict) -> str:
     ]
     for a in rep['appendages_removed']:
         lines.append(f"   - core {a['core_mm3']:.0f} mm³, neck thinner than {a['neck_under_mm']} mm")
+    pen = rep.get('peninsulas_trimmed', [])
+    lines.append(f"Long skinny peninsulas trimmed: {len(pen)}")
+    for q in pen:
+        lines.append(f"   - about {q['length_mm']:.0f} mm long, {q['width_mm']:.1f} mm wide")
     lines.append(f"Floating pieces dropped: {rep['floating_pieces_dropped']}")
     lines.append(f"Still thinner than 1 mm (outside protected zones): {rep['thinner_than_1mm_mm3']:.0f} mm³")
     if 'protected_zone_changed_voxels' in rep:
