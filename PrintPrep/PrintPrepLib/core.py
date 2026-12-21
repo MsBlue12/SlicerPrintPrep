@@ -48,6 +48,10 @@ class Params:
     keep_largest: bool = True
     fill_cavities: bool = True
     exclude_protected: bool = True    # never fill into the protected segments themselves
+    thicken_near_protected: bool = True   # bone near protected segments may grow outward (never into them)
+    socket_clearance_mm: float = 0.5  # bone this close to protected segments stays exactly as segmented
+    insertion_axis: tuple | None = None   # (array axis, +1/-1): side protected parts are inserted from
+                                          # (+1 = higher array index); no new bone is added in their path
 
 
 @dataclass
@@ -335,7 +339,25 @@ def prepare(mask, spacing, protect=None, crop_box=None, params: Params | None = 
     del inside
     want = np.clip(p.min_wall_mm / 2 - half, p.thicken_mm, max(p.max_thicken_mm, p.thicken_mm)).astype(np.float32)
     del half
-    body = (smooth(sdf) < ramp * want) | (work2 & protected_zone)
+    if prot.any() and p.thicken_near_protected:
+        # grow bone near teeth too (e.g. thin bone around a root), but keep the socket layer exact
+        socket = dP <= p.socket_clearance_mm
+        ramp2 = np.clip((dP - p.socket_clearance_mm) / 1.0, 0, 1).astype(np.float32)
+    else:
+        socket = protected_zone
+        ramp2 = ramp
+    body = (smooth(sdf) < ramp2 * want) | (work2 & protected_zone)
+    if prot.any() and p.thicken_near_protected:
+        # keep the teeth's insertion path clear: no new bone in the teeth (+clearance) or in the
+        # space they sweep through when slid in along the insertion direction
+        keep_out = dP <= p.socket_clearance_mm
+        if p.insertion_axis is not None:
+            ax, sign = p.insertion_axis
+            # extend the keep-out region toward the side the parts come in from
+            sweep = keep_out if sign > 0 else np.flip(keep_out, ax)
+            sweep = np.logical_or.accumulate(sweep, axis=ax)
+            keep_out = sweep if sign > 0 else np.flip(sweep, ax)
+        body &= ~(keep_out & ~work2)
     # thickening must not grow back into what was deliberately removed
     body &= ~(cut & ~work2) | protected_zone
     body &= ~(nd.binary_dilation(cut, iterations=1) & ~work2 & ~protected_zone)
@@ -345,7 +367,8 @@ def prepare(mask, spacing, protect=None, crop_box=None, params: Params | None = 
     # --- connectivity, cavities, protected zones
     if p.exclude_protected:
         body &= ~prot
-    body = np.where(protected_zone, work, body)
+    body = np.where(socket, work, body)        # socket layer exactly as segmented
+    body |= work & protected_zone              # never lose original bone near teeth
     body &= keep_box
     dropped = 0
     dropped_mask = np.zeros(body.shape, bool)
@@ -375,7 +398,7 @@ def prepare(mask, spacing, protect=None, crop_box=None, params: Params | None = 
     report['added_mm3'] = round(float(added_c.sum() * vox), 1)
     if prot.any():
         # loose fragments that were dropped are reported separately, not as changes
-        changed = (out_c != (orig & keep_box)) & protected_zone & ~dropped_mask
+        changed = (out_c != (orig & keep_box)) & socket & ~dropped_mask
         report['protected_zone_changed_voxels'] = int(changed.sum())
         report['protected_zone_fragments_dropped_mm3'] = round(float((dropped_mask & protected_zone).sum() * vox), 1)
 
@@ -401,5 +424,5 @@ def format_report(rep: dict) -> str:
     lines.append(f"Floating pieces dropped: {rep['floating_pieces_dropped']}")
     lines.append(f"Still thinner than 1 mm (outside protected zones): {rep['thinner_than_1mm_mm3']:.0f} mm³")
     if 'protected_zone_changed_voxels' in rep:
-        lines.append(f"Protected zone changed voxels: {rep['protected_zone_changed_voxels']} (should be 0)")
+        lines.append(f"Socket surfaces changed (voxels touching protected segments): {rep['protected_zone_changed_voxels']} (should be 0)")
     return '\n'.join(lines)

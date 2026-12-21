@@ -22,7 +22,7 @@ and the protected cylinder (orange) and the material around it are untouched.*
 | Peninsulas | Long, narrow thin members that reach far from solid bone (with a free end, not part of a wall) are trimmed back to a short stub. Teeth zones are left alone | Peninsula settings in `Params` |
 | Thicken | Thin walls grow until they reach a minimum wall (default 1.2 mm), at least 0.45 mm, at most 1 mm per side; growth ramps to zero near protected segments | Thicken by |
 | Clean up | Keep the largest piece, fill enclosed cavities | checkboxes |
-| Protect | Bone within the protect distance of protected segments is restored exactly | Protect distance (default 2 mm) |
+| Protect | Nothing is removed near protected segments. Bone there may still be thickened outward, but the layer touching them (0.5 mm) stays exactly as segmented and no bone is added in the path they slide in along (from below), so teeth still fit | Protect distance (default 2 mm) |
 
 Results are added as three new segments so you can review before exporting:
 

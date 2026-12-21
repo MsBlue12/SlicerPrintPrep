@@ -155,6 +155,14 @@ class PrintPrepLogic(ScriptedLoadableModuleLogic):
         sp = volumeNode.GetSpacing()               # (i, j, k)
         spacing = (sp[2], sp[1], sp[0])           # array order (k, j, i)
         box = self.roi_to_box(roiNode, volumeNode, mask.shape) if roiNode else None
+        if params is None:
+            params = Params()
+        if protect is not None and params.insertion_axis is None:
+            # protected parts (teeth) are assumed to slide in from below (inferior side)
+            m = vtk.vtkMatrix4x4(); volumeNode.GetIJKToRASMatrix(m)
+            s_comp = [m.GetElement(2, c) for c in range(3)]          # S component of the i, j, k axes
+            c = int(np.argmax(np.abs(s_comp)))
+            params.insertion_axis = (2 - c, -1 if s_comp[c] > 0 else 1)
 
         res = prepare(mask, spacing, protect=protect, crop_box=box, params=params, log=log)
 
