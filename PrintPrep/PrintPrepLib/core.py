@@ -308,6 +308,11 @@ def prepare(mask, spacing, protect=None, crop_box=None, params: Params | None = 
             dfin = np.where(np.isfinite(dist), dist, reach + 1)
             # how far each piece reaches away from support (along its length, not along a wall's edge)
             outreach = nd.maximum(dfin, lab, idx) - nd.minimum(dfin, lab, idx)
+            # pieces not connected to solid support at all (only joined later, if ever, by
+            # thickening) have no measurable reach: judge them by their length instead
+            unreached = nd.minimum(dfin, lab, idx) > reach
+            if unreached.any():
+                outreach = np.where(unreached, _first_width(far, lab, idx, spacing), outreach)
             vols = nd.sum(far, lab, idx) * vox
             kill = np.zeros(n + 1, bool)
             objs = nd.find_objects(lab)
@@ -342,7 +347,9 @@ def prepare(mask, spacing, protect=None, crop_box=None, params: Params | None = 
     if prot.any() and p.thicken_near_protected:
         # grow bone near teeth too (e.g. thin bone around a root), but keep the socket layer exact
         socket = dP <= p.socket_clearance_mm
-        ramp2 = np.clip((dP - p.socket_clearance_mm) / 1.0, 0, 1).astype(np.float32)
+        # fade growth in gently over a few mm so no step appears along the root outlines
+        ramp2 = np.clip((dP - p.socket_clearance_mm) / max(p.ramp_mm, 1.0), 0, 1).astype(np.float32)
+        ramp2 = nd.gaussian_filter(ramp2, [1.0 / s for s in spacing])
     else:
         socket = protected_zone
         ramp2 = ramp
