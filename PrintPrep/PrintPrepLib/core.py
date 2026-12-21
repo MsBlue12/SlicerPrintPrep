@@ -41,7 +41,9 @@ class Params:
     peninsula_core_radius_mm: float = 2.0   # material thicker than 2x this counts as solid support
     peninsula_stub_mm: float = 3.0    # thin material further than this from solid support is checked
     peninsula_max_width_mm: float = 8.0     # ...and removed if it is narrower than this (a strip or rod)
-    peninsula_elongation: float = 1.5       # ...and reaches at least this many times its width away from support
+    peninsula_elongation: float = 1.2       # ...and is at least this many times longer than wide
+    sheet_support_radius_mm: float = 6.0    # wide thin sheets count as support (0 = off) ...
+    sheet_support_fill: float = 0.6         # ... if a box this size around them is this flat-sheet-full
     peninsula_teeth_clearance_mm: float = -1.0  # peninsula search stays this far from protected segments (-1: protect + ramp)
     appendage_max_volume_mm3: float = 300.0   # larger chunks are kept even if their neck is weak
     cut_face_margin_mm: float = 1.5   # appendage candidates touching crop faces are kept
@@ -295,16 +297,32 @@ def prepare(mask, spacing, protect=None, crop_box=None, params: Params | None = 
     if p.peninsula_stub_mm > 0:
         core = _opening(body, p.peninsula_core_radius_mm, spacing)
         thin = body & ~core
+        support = core
+        if p.sheet_support_radius_mm > 0 and thin.any():
+            # wide thin sheets also count as support: around a point on a sheet, a disc of radius R
+            # is mostly filled; around a point on a narrow strip it is not
+            R = p.sheet_support_radius_mm
+            size = [2 * int(round(R / s)) + 1 for s in spacing]
+            frac = nd.uniform_filter(thin.astype(np.float32), size=size)          # filled fraction of the box
+            half = nd.maximum_filter(np.where(thin, _edt(body, spacing), 0).astype(np.float32), size=3)
+            t_loc = np.maximum(2 * half, min(spacing))
+            box_side = np.array(size) * np.array(spacing)
+            # a flat sheet through the box fills about (side^2 * t) / side^3 = t / side
+            sheetness = frac * float(np.mean(box_side)) / t_loc
+            support = core | (thin & (sheetness >= p.sheet_support_fill))
+            del frac, half, t_loc, sheetness
         reach = p.peninsula_stub_mm + p.peninsula_max_width_mm * 4
-        dist = _geodesic(core, body, spacing, reach)
+        dist = _geodesic(support, body, spacing, reach)
         # stay out of the whole teeth zone, including the ramp where thickening fades in
         clear = p.peninsula_teeth_clearance_mm if p.peninsula_teeth_clearance_mm >= 0 else p.protect_mm + p.ramp_mm
         near_prot = (dP <= clear) if prot.any() else protected_zone
         far = thin & (dist > p.peninsula_stub_mm) & ~near_prot
+        if debug is not None: debug['pen_support'] = (support.copy(), sl); debug['pen_dist'] = (dist.copy(), sl)
         lab, n = nd.label(far)
         if n:
             idx = np.arange(1, n + 1)
             w2 = _second_width(far, lab, idx, spacing)
+            w1 = _first_width(far, lab, idx, spacing)
             dfin = np.where(np.isfinite(dist), dist, reach + 1)
             # how far each piece reaches away from support (along its length, not along a wall's edge)
             outreach = nd.maximum(dfin, lab, idx) - nd.minimum(dfin, lab, idx)
@@ -312,12 +330,16 @@ def prepare(mask, spacing, protect=None, crop_box=None, params: Params | None = 
             # thickening) have no measurable reach: judge them by their length instead
             unreached = nd.minimum(dfin, lab, idx) > reach
             if unreached.any():
-                outreach = np.where(unreached, _first_width(far, lab, idx, spacing), outreach)
+                outreach = np.where(unreached, w1, outreach)
             vols = nd.sum(far, lab, idx) * vox
             kill = np.zeros(n + 1, bool)
             objs = nd.find_objects(lab)
             for i in range(n):
-                if vols[i] < 0.5 or w2[i] > p.peninsula_max_width_mm or outreach[i] < p.peninsula_elongation * max(w2[i], min(spacing)):
+                # a peninsula points *away* from its support: distance grows along its length
+                # (a band along the edge of a wall has a small distance range for its length)
+                if (vols[i] < 0.5 or w2[i] > p.peninsula_max_width_mm
+                        or w1[i] < p.peninsula_elongation * max(w2[i], min(spacing))
+                        or outreach[i] < 0.6 * w1[i]):
                     continue
                 g = [int(np.ceil(2.0 / s)) for s in spacing]
                 w = tuple(slice(max(o.start - gg, 0), o.stop + gg) for o, gg in zip(objs[i], g))

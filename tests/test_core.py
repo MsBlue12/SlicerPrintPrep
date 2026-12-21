@@ -16,7 +16,7 @@ def grid(shape=(80, 120, 160)):
 
 
 def slab(z, y, x):
-    return (z > 4) & (z < 9) & (y > 4) & (y < 26) & (x > 4) & (x < 26)
+    return (z > 4) & (z < 9) & (y > 4) & (y < 26) & (x > 4) & (x < 36)
 
 
 def test_knob_on_thin_neck_is_removed():
@@ -108,3 +108,13 @@ def test_long_skinny_strip_is_trimmed_but_wide_wall_stays():
     assert not res.mask[int(17 / H), int(10 / H), int(9.5 / H)], 'tip of the skinny fin should be trimmed'
     assert res.mask[int(17 / H), int(20 / H), int(20 / H)], 'wide wall must stay'
     # (a fin this small may already go in the spike step; either way the tip must be gone)
+
+
+def test_narrow_strip_growing_out_of_thin_sheet_is_trimmed():
+    z, y, x = grid((140, 120, 160))
+    base = slab(z, y, x)
+    sheet = (x > 4) & (x < 36) & (y > 14.5) & (y < 15.5) & (z >= 9) & (z < 22)      # 32 x 13 mm, 1 mm thick
+    strip = (x > 18.5) & (x < 21.5) & (y > 14.5) & (y < 15.5) & (z >= 22) & (z < 32)  # 3 mm wide, 10 mm up
+    res = prepare(base | sheet | strip, SP, params=Params())
+    assert res.mask[int(16 / H), int(15 / H), int(10 / H)], 'the sheet itself must stay'
+    assert not res.mask[int(29 / H), int(15 / H), int(20 / H)], 'the strip sticking out of the sheet should be trimmed'
